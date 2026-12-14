@@ -102,7 +102,9 @@ BINARY_FILENAME="${BIN_NAME}-${OS}-${ARCH}${EXT}"
 EXPECTED_HASH="$(grep "${BINARY_FILENAME}" "$CHECKSUM_FILE" | awk '{print $1}')"
 
 if [ -z "$EXPECTED_HASH" ]; then
-  echo "Warning: no se pudo verificar checksum (${BINARY_FILENAME} no encontrado en checksums.txt)"
+  echo "Error: no se encontró checksum para ${BINARY_FILENAME} (issue #16: sin checksum no se instala)"
+  rm -f "$DOWNLOAD_FILE" "$CHECKSUM_FILE"
+  exit 1
 elif command -v sha256sum >/dev/null 2>&1; then
   COMPUTED_HASH="$(sha256sum "$DOWNLOAD_FILE" | awk '{print $1}')"
   if [ "$EXPECTED_HASH" != "$COMPUTED_HASH" ]; then
@@ -124,7 +126,9 @@ elif command -v shasum >/dev/null 2>&1; then
   fi
   echo "Checksum SHA256 verificado correctamente."
 else
-  echo "Warning: no se pudo verificar checksum (falta sha256sum o shasum)"
+  echo "Error: no se pudo verificar checksum (falta sha256sum o shasum)"
+  rm -f "$DOWNLOAD_FILE" "$CHECKSUM_FILE"
+  exit 1
 fi
 
 rm -f "$CHECKSUM_FILE"
