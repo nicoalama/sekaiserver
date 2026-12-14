@@ -100,6 +100,7 @@ Priority: environment variable > CLI flag > config file.
 | Allow non-loopback backend | — | `--allow-external-host` | `false` |
 | Max response body (MB) | — | `--max-body-size` | `10` |
 | Config path | — | `--config` | platform default |
+| Version (diagnostic, exits immediately) | — | `--version` | — |
 
 ## Protocol (agent ↔ core)
 

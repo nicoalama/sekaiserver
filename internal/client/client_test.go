@@ -12,6 +12,25 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestWSURLIsWebSocketToCore(t *testing.T) {
+	// Único transporte del agente: WebSocket contra el core (#14).
+	// Sin polling a la web ni HTTP al relay.
+	cases := []struct {
+		relay string
+		want  string
+	}{
+		{relay: "ws://127.0.0.1:18080", want: "ws://127.0.0.1:18080/ws"},
+		{relay: "wss://core.sekailink.dev", want: "wss://core.sekailink.dev/ws"},
+		{relay: "https://core.sekailink.dev:8443", want: "wss://core.sekailink.dev:8443/ws"},
+	}
+	for _, tc := range cases {
+		c := New(&config.Config{Relay: tc.relay, LocalHost: "127.0.0.1", LocalPort: 11434, MaxBodySizeMB: 10})
+		if got := c.wsURL(); got != tc.want {
+			t.Fatalf("wsURL(%q) = %q, want %q", tc.relay, got, tc.want)
+		}
+	}
+}
+
 func TestCancelRequestAbortsRegisteredContext(t *testing.T) {
 	c := New(&config.Config{LocalHost: "127.0.0.1", LocalPort: 11434, MaxBodySizeMB: 10})
 

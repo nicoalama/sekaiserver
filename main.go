@@ -13,9 +13,15 @@ import (
 	"sekailink/server/internal/config"
 )
 
+// version se inyecta en release con -X main.version=<tag>
+// (ver .github/workflows/release.yml). Es el modo diagnóstico del
+// binario: --version imprime y sale, sin conectar a nada (issue #14).
+var version = "dev"
+
 func main() {
 	log.SetFlags(log.Ltime | log.Lshortfile)
 
+	showVersion := flag.Bool("version", false, "print version and exit")
 	cfgPath := flag.String("config", "", "path to config file")
 	relay := flag.String("relay", "ws://localhost:8080", "sekai-core WebSocket address")
 	urlProvider := flag.String("url-provider", "", "URL provider (from web dashboard)")
@@ -25,6 +31,11 @@ func main() {
 	allowExternalHost := flag.Bool("allow-external-host", false, "allow proxying to non-loopback addresses")
 	maxBodySize := flag.Int("max-body-size", config.DefaultMaxBodySizeMB, "max response body size in MB (1-100)")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("sekai-server %s\n", version)
+		return
+	}
 
 	if *cfgPath == "" {
 		defaultPath, err := config.DefaultConfigPath()

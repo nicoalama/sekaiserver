@@ -33,7 +33,7 @@ jobs:
           [ "${{ matrix.os }}" = "windows" ] && ext=".exe"
           output="sekai-server-${{ matrix.os }}-${{ matrix.arch }}${ext}"
           GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} \
-            go build -ldflags="-s -w" -o "$output" .
+            go build -ldflags="-s -w -X main.version=${{ github.ref_name }}" -o "$output" .
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

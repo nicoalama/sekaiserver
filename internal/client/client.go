@@ -193,6 +193,7 @@ func (c *Client) connectAndServe() error {
 
 	go c.pingLoop(conn, stopPing)
 
+	log.Printf("websocket connected to relay, authenticating (code %s)", c.cfg.ExtractCode())
 	if err := c.authenticate(conn); err != nil {
 		return err
 	}

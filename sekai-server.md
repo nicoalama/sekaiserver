@@ -43,6 +43,7 @@ Definido en `sekai-core/internal/protocol/messages.go` y espejado en
 | `response` (agent→core) | `{"id", "statusCode", "headers", "body"}` |
 | `stream_chunk` (agent→core) | `{"id", "data"}` — fragmento SSE crudo |
 | `stream_end` (agent→core) | `{"id"}` |
+| `cancel` (core→agent) | `{"id"}` — abortar el request local en curso |
 | `heartbeat` (agent→core) | keepalive (gorilla/websocket ping/pong nativo) |
 
 Reglas:
