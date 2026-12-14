@@ -1,58 +1,54 @@
 # sekai-server
 
-**Sekai Link tunnel agent** — a lightweight Go binary that runs on your machine and connects your local LLM (Ollama, LM Studio, etc.) to the cloud via a persistent WebSocket relay.
+**Sekai Link tunnel agent** — a lightweight Go binary that runs on your machine and connects your local LLM (Ollama, LM Studio, etc.) to the cloud via a persistent outbound WebSocket to `sekai-core`.
+
+> Canonical architecture (transport, privacy, plans, deploy):
+> [`sekailink/docs/architecture.md`](https://github.com/nicoalama/sekailink/blob/main/docs/architecture.md)
 
 ## How it works
 
 ```
-   OpenAI-compatible client
-         │
-         ▼
-  ┌─────────────────┐
-  │  sekailink.dev  │  Web dashboard — manage credentials
-  └────────┬────────┘
-           │ POST /api/validate
-           ▼
-  ┌─────────────────┐
-  │   sekai-core    │  WebSocket relay (self-hosted on your VPS)
-  └────────┬────────┘
-           │ wss://core.sekailink.dev
-           ▼
-  ┌─────────────────┐
-  │  sekai-server   │  ← You are here
-  └────────┬────────┘
-           │ HTTP
-           ▼
-  ┌─────────────────┐
-  │  Ollama / LLM   │  Local, private, no data leaves your machine
-  └─────────────────┘
+OpenAI-compatible client
+        │  HTTPS  https://<host>/t_<code>/v1/chat/completions  + API key
+        ▼
+   sekai-core (data plane)
+        │  WebSocket (wss://<core>/ws) — agent connects OUTBOUND
+        ▼
+   sekai-server  ← you are here
+        │  HTTP localhost
+        ▼
+   Ollama / LM Studio / any OpenAI-compatible local backend
 ```
+
+- The web (`sekailink.vercel.app`) is the **control plane**: login,
+  dashboard and credential management. Legacy `/t_<code>/...` URLs are
+  forwarded by the web to the core while `SEKAI_CORE_URL` is configured.
+- The agent never polls anything and never accepts inbound connections.
+- Streaming is passthrough: chunks (including SSE `[DONE]`) are forwarded
+  as-is. Prompt/response content is not stored anywhere in the stack.
 
 ## Quick start
 
-1. Go to **[sekailink.dev](https://sekailink.dev)** and log in with Google.
-2. Generate a credential — you'll get a **URL Provider** and an **API Key**.
+1. Go to **[sekailink.vercel.app](https://sekailink.vercel.app)** and log in.
+2. Create a credential. You get a **URL Provider** (`/t_<code>`) and an
+   **API Key** — the key is shown **once**; copy it then. Rotate it any
+   time from the credential dashboard.
 3. Install and run sekai-server:
 
-### Option A: Binary (recommended)
-
 ```bash
-curl -sL https://sekailink.dev/install | sh -s -- \
+curl -sL https://sekailink.vercel.app/install | sh -s -- \
   --relay=wss://core.sekailink.dev \
-  --url-provider=https://sekailink.dev/t_YOUR_CODE \
+  --url-provider=https://sekailink.vercel.app/t_YOUR_CODE \
   --api-key=sk_YOUR_API_KEY
 ```
 
-Or run interactively (the script will prompt you):
+> `core.sekailink.dev` is the planned production core host (deployment
+> pending). Until it is live, point `--relay` at a self-hosted core, e.g.
+> `--relay=ws://localhost:8080`.
 
-```bash
-curl -sL https://sekailink.dev/install | sh
-```
-
-### Option B: Docker
+### Docker
 
 ```yaml
-# docker-compose.yml
 services:
   ollama:
     image: ollama/ollama:latest
@@ -68,9 +64,10 @@ services:
     depends_on:
       - ollama
     environment:
-      - RELAY=wss://core.sekailink.dev
-      - URL_PROVIDER=https://sekailink.dev/t_YOUR_CODE
-      - API_KEY=sk_YOUR_API_KEY
+      # main.go reads SEKAILINK_API_KEY (not API_KEY)
+      - SEKAILINK_API_KEY=sk_YOUR_API_KEY
+      - RELAY=ws://host.docker.internal:8080
+      - URL_PROVIDER=https://sekailink.vercel.app/t_YOUR_CODE
       - LOCAL_HOST=ollama
       - LOCAL_PORT=11434
 
@@ -82,66 +79,44 @@ volumes:
 docker compose up -d
 ```
 
-4. Use any OpenAI-compatible client pointing to `https://sekailink.dev/t_YOUR_CODE/v1/chat/completions` with your API key.
+4. Point any OpenAI-compatible client at
+   `https://sekailink.vercel.app/t_YOUR_CODE/v1/chat/completions` with
+   your API key (`x-api-key` header or `Authorization: Bearer`).
 
 ## Configuration
 
-sekai-server accepts configuration via three sources (in order of priority):
+Priority: environment variable > CLI flag > config file.
 
-| Source | Example |
-|--------|---------|
-| Environment variable | `RELAY=wss://...` `URL_PROVIDER=https://...` `API_KEY=sk_...` `LOCAL_HOST=localhost` `LOCAL_PORT=11434` |
-| CLI flag | `--relay wss://... --url-provider https://... --api-key sk_...` |
-| Config file | `~/.config/sekai-server/config.json` (auto-created on first run) |
+| Setting | Env var | Flag | Default |
+|---|---|---|---|
+| Core WebSocket | `RELAY` | `--relay` | `ws://localhost:8080` |
+| Credential URL | `URL_PROVIDER` | `--url-provider` | — |
+| API key | `SEKAILINK_API_KEY` | `--api-key` | — |
+| Local host | `LOCAL_HOST` | `--local-host` | `localhost` |
+| Local port | `LOCAL_PORT` | `--local-port` | `11434` |
+| Allow non-loopback backend | — | `--allow-external-host` | `false` |
+| Max response body (MB) | — | `--max-body-size` | `10` |
+| Config path | — | `--config` | platform default |
 
-### All flags
+## Protocol (agent ↔ core)
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--relay` | `ws://localhost:8080` | WebSocket address of sekai-core |
-| `--url-provider` | — | URL provider from dashboard |
-| `--api-key` | — | API key from dashboard |
-| `--local-host` | `localhost` | Host where your LLM is running |
-| `--local-port` | `11434` | Port where your LLM is listening |
-| `--allow-external-host` | `false` | Allow proxying to non-loopback addresses |
-| `--max-body-size` | `10` | Max response body in MB (1–100) |
-| `--config` | `~/.config/sekai-server/config.json` | Path to config file |
+JSON messages over one persistent WebSocket (`sekai-core/internal/protocol`):
 
-## Use from anywhere
+| Type | Direction | Payload |
+|---|---|---|
+| `auth` | agent → core | `{code, key}` (first message) |
+| `auth_ok` / `error` | core → agent | — |
+| `request` | core → agent | `{id, method, path, headers, body?, stream}` |
+| `response` | agent → core | `{id, statusCode, headers, body}` |
+| `stream_chunk` / `stream_end` | agent → core | `{id, data}` / `{id}` |
+| `heartbeat` | agent → core | keepalive |
 
-Once sekai-server is running, your local LLM is available at:
-
-```
-https://sekailink.dev/t_YOUR_CODE/v1/models
-https://sekailink.dev/t_YOUR_CODE/v1/chat/completions
-https://sekailink.dev/t_YOUR_CODE/v1/completions
-```
-
-Just pass your API key in the `x-api-key` header (or `Authorization: Bearer`).
-
-### Tools that work out of the box
-
-sekai-server exposes a standard OpenAI-compatible API, so any tool that supports OpenAI can connect:
-
-- [opencode](https://opencode.ai)
-- [Cursor](https://cursor.com)
-- [Hermes Agent](https://hermes-agent.nousresearch.com) (by Nous Research)
-- [OpenClaw](https://openclaw.ai)
-- [LangChain](https://langchain.com)
-- Any OpenAI-compatible SDK
-
-### LLM Providers
-
-Tested with **Ollama**. Should work with any local LLM that exposes an HTTP API — **LM Studio**, **llama.cpp**, **LocalAI**, **vLLM**, and anything serving an OpenAI-compatible endpoint. If it runs on your machine, sekai-server can tunnel it.
-
-## Architecture
-
-- **sekai-server** establishes a persistent outbound WebSocket connection to **sekai-core**. It authenticates with your credential's code + API key, then receives incoming HTTP requests in real-time.
-- Requests are proxied to your local LLM over plain HTTP.
-- Responses are streamed back through the WebSocket connection to sekai-core, which relays them to the original caller.
-- No inbound ports, no public IP, no VPN needed.
+Transitional note: today the agent authenticates with the credential
+`code` + API key (the same key clients use). The target design
+(enrollment token → server token for the agent, Gate keys for clients)
+is tracked in the milestone issues #15/#26/#27.
 
 ## Related
 
-- **sekai-core** — WebSocket relay server (part of the stack, separate binary)
-- **[sekailink.dev](https://sekailink.dev)** — Web dashboard for credential management
+- **sekai-core** — WebSocket relay / data plane ([repo](https://github.com/nicoalama/sekai-core))
+- **sekailink** — Web dashboard / control plane ([repo](https://github.com/nicoalama/sekailink))
