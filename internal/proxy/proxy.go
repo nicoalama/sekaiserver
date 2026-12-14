@@ -199,11 +199,22 @@ func (p *Proxy) ForwardStream(ctx context.Context, method, path string, headers 
 		for {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 {
-				ch <- StreamChunk{Data: string(line)}
+				// El canal está acotado (16): si el consumidor paró
+				// (cancel del core, issue #10/#13), salir en vez de
+				// bloquear este goroutine para siempre. El ctx en el
+				// request ya cerró resp.Body.
+				select {
+				case ch <- StreamChunk{Data: string(line)}:
+				case <-ctx.Done():
+					return
+				}
 			}
 			if err != nil {
 				if err != io.EOF {
-					ch <- StreamChunk{Err: err}
+					select {
+					case ch <- StreamChunk{Err: err}:
+					case <-ctx.Done():
+					}
 				}
 				return
 			}

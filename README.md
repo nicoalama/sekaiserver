@@ -26,6 +26,9 @@ OpenAI-compatible client
 - The agent never polls anything and never accepts inbound connections.
 - Streaming is passthrough: chunks (including SSE `[DONE]`) are forwarded
   as-is. Prompt/response content is not stored anywhere in the stack.
+  If the downstream client stops consuming, the core aborts the stream
+  and cancels upstream (#13); the agent then stops reading from the
+  local backend immediately.
 
 ## Quick start
 
