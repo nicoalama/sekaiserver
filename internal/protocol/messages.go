@@ -9,6 +9,7 @@ const (
 	MsgResponse    MessageType = "response"
 	MsgStreamChunk MessageType = "stream_chunk"
 	MsgStreamEnd   MessageType = "stream_end"
+	MsgCancel      MessageType = "cancel"
 	MsgHeartbeat   MessageType = "heartbeat"
 	MsgError       MessageType = "error"
 )
@@ -45,5 +46,11 @@ type StreamChunkPayload struct {
 }
 
 type StreamEndPayload struct {
+	ID string `json:"id"`
+}
+
+// CancelPayload: el core pide abortar el request porque su cliente
+// HTTP se desconectó (issue #10).
+type CancelPayload struct {
 	ID string `json:"id"`
 }

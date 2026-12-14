@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -117,7 +118,7 @@ func filterResponseHeaders(resp *http.Response) map[string]string {
 	return out
 }
 
-func (p *Proxy) Forward(method, path string, headers map[string]string, body string) (*Result, error) {
+func (p *Proxy) Forward(ctx context.Context, method, path string, headers map[string]string, body string) (*Result, error) {
 	if err := validatePath(path); err != nil {
 		return nil, err
 	}
@@ -132,7 +133,7 @@ func (p *Proxy) Forward(method, path string, headers map[string]string, body str
 		reqBody = strings.NewReader(body)
 	}
 
-	req, err := http.NewRequest(method, safeURL, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, safeURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
@@ -160,7 +161,7 @@ func (p *Proxy) Forward(method, path string, headers map[string]string, body str
 	}, nil
 }
 
-func (p *Proxy) ForwardStream(method, path string, headers map[string]string, body string) (<-chan StreamChunk, error) {
+func (p *Proxy) ForwardStream(ctx context.Context, method, path string, headers map[string]string, body string) (<-chan StreamChunk, error) {
 	if err := validatePath(path); err != nil {
 		return nil, err
 	}
@@ -175,7 +176,7 @@ func (p *Proxy) ForwardStream(method, path string, headers map[string]string, bo
 		reqBody = strings.NewReader(body)
 	}
 
-	req, err := http.NewRequest(method, safeURL, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, safeURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}

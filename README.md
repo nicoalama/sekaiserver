@@ -109,6 +109,7 @@ JSON messages over one persistent WebSocket (`sekai-core/internal/protocol`):
 | `request` | core → agent | `{id, method, path, headers, body?, stream}` |
 | `response` | agent → core | `{id, statusCode, headers, body}` |
 | `stream_chunk` / `stream_end` | agent → core | `{id, data}` / `{id}` |
+| `cancel` | core → agent | `{id}` — abort the in-flight local request |
 | `heartbeat` | agent → core | keepalive |
 
 Transitional note: today the agent authenticates with the credential

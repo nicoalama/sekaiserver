@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -16,27 +17,68 @@ import (
 )
 
 const (
-	reconnectDelay  = 5 * time.Second
-	writeTimeout    = 30 * time.Second
-	maxConcurrent   = 10
+	reconnectDelay = 5 * time.Second
+	writeTimeout   = 30 * time.Second
+	maxConcurrent  = 10
 )
 
 type Client struct {
-	cfg   *config.Config
-	p     *proxy.Proxy
-	done  chan struct{}
-	conn  *websocket.Conn
+	cfg    *config.Config
+	p      *proxy.Proxy
+	done   chan struct{}
+	conn   *websocket.Conn
 	connMu sync.Mutex
-	sem   chan struct{}
+	sem    chan struct{}
+
+	// Una entrada por request en curso: el core manda `cancel` cuando
+	// su cliente HTTP se desconecta y acá abortamos contra el backend.
+	cancelMu sync.Mutex
+	cancels  map[string]context.CancelFunc
 }
 
 func New(cfg *config.Config) *Client {
 	target := fmt.Sprintf("http://%s:%d", cfg.LocalHost, cfg.LocalPort)
 	return &Client{
-		cfg:  cfg,
-		p:    proxy.New(target, cfg.MaxBodySizeMB),
-		done: make(chan struct{}),
-		sem:  make(chan struct{}, maxConcurrent),
+		cfg:     cfg,
+		p:       proxy.New(target, cfg.MaxBodySizeMB),
+		done:    make(chan struct{}),
+		sem:     make(chan struct{}, maxConcurrent),
+		cancels: make(map[string]context.CancelFunc),
+	}
+}
+
+// registerCancel crea el contexto cancelable de un request y lo
+// registra para poder abortarlo cuando llega un `cancel` del core.
+func (c *Client) registerCancel(id string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cancelMu.Lock()
+	if c.cancels == nil {
+		c.cancels = make(map[string]context.CancelFunc)
+	}
+	c.cancels[id] = cancel
+	c.cancelMu.Unlock()
+	return ctx, cancel
+}
+
+// unregisterCancel retira el registro y libera el contexto.
+func (c *Client) unregisterCancel(id string) {
+	c.cancelMu.Lock()
+	cancel := c.cancels[id]
+	delete(c.cancels, id)
+	c.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// cancelRequest aborta el backend request si sigue en curso.
+func (c *Client) cancelRequest(id string) {
+	c.cancelMu.Lock()
+	cancel := c.cancels[id]
+	delete(c.cancels, id)
+	c.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -142,6 +184,15 @@ func (c *Client) connectAndServe() error {
 				}()
 			}
 
+		case protocol.MsgCancel:
+			var p protocol.CancelPayload
+			if err := json.Unmarshal([]byte(msg.Payload), &p); err != nil {
+				log.Printf("invalid cancel payload: %v", err)
+				continue
+			}
+			log.Printf("cancel requested for %s (client disconnected)", p.ID)
+			c.cancelRequest(p.ID)
+
 		case protocol.MsgHeartbeat:
 			// gorilla/websocket handles ping/pong natively
 
@@ -188,8 +239,15 @@ func (c *Client) handleRequest(req protocol.RequestPayload) {
 		reqBody = *req.Body
 	}
 
-	result, err := c.p.Forward(req.Method, req.Path, req.Headers, reqBody)
+	ctx, _ := c.registerCancel(req.ID)
+	defer c.unregisterCancel(req.ID)
+
+	result, err := c.p.Forward(ctx, req.Method, req.Path, req.Headers, reqBody)
 	if err != nil {
+		if ctx.Err() != nil {
+			log.Printf("request %s cancelled", req.ID)
+			return
+		}
 		log.Printf("proxy error for %s: %v", req.ID, err)
 		c.sendError(req.ID, err)
 		return
@@ -220,8 +278,15 @@ func (c *Client) handleStreamRequest(req protocol.RequestPayload) {
 		reqBody = *req.Body
 	}
 
-	ch, err := c.p.ForwardStream(req.Method, req.Path, req.Headers, reqBody)
+	ctx, _ := c.registerCancel(req.ID)
+	defer c.unregisterCancel(req.ID)
+
+	ch, err := c.p.ForwardStream(ctx, req.Method, req.Path, req.Headers, reqBody)
 	if err != nil {
+		if ctx.Err() != nil {
+			log.Printf("stream %s cancelled", req.ID)
+			return
+		}
 		log.Printf("proxy stream error for %s: %v", req.ID, err)
 		c.sendError(req.ID, err)
 		return
@@ -248,6 +313,11 @@ func (c *Client) handleStreamRequest(req protocol.RequestPayload) {
 			log.Printf("send stream chunk for %s: %v", req.ID, err)
 			return
 		}
+	}
+
+	if ctx.Err() != nil {
+		// Cancelado por el core: el pending ya no existe allá.
+		return
 	}
 
 	endPayload, _ := json.Marshal(protocol.StreamEndPayload{ID: req.ID})

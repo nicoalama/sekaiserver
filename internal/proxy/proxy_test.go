@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -64,7 +65,7 @@ func TestForwardStreamPreservesSSEBytes(t *testing.T) {
 	defer srv.Close()
 
 	p := New(srv.URL, 10)
-	ch, err := p.ForwardStream("POST", "/v1/chat/completions",
+	ch, err := p.ForwardStream(context.Background(), "POST", "/v1/chat/completions",
 		map[string]string{"content-type": "application/json"},
 		`{"model":"fake","stream":true,"messages":[]}`)
 	if err != nil {
@@ -72,5 +73,50 @@ func TestForwardStreamPreservesSSEBytes(t *testing.T) {
 	}
 	if got := collectStream(t, ch); got != want {
 		t.Fatalf("stream bytes mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestForwardStreamContextCancelStopsRead(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: first\n\n")
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	p := New(srv.URL, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := p.ForwardStream(ctx, "POST", "/v1/chat/completions",
+		map[string]string{"content-type": "application/json"}, `{"stream":true}`)
+	if err != nil {
+		t.Fatalf("ForwardStream: %v", err)
+	}
+
+	select {
+	case chunk := <-ch:
+		if chunk.Data != "data: first\n" {
+			t.Fatalf("first chunk = %q", chunk.Data)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first chunk")
+	}
+
+	cancel()
+
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+		case <-timeout:
+			t.Fatal("stream did not stop after context cancel")
+		}
 	}
 }
