@@ -156,9 +156,8 @@ func (c *Config) RelayHost() string {
 	if idx := strings.Index(raw, "/"); idx != -1 {
 		raw = raw[:idx]
 	}
-	if idx := strings.Index(raw, ":"); idx != -1 {
-		raw = raw[:idx]
-	}
+	// El puerto (si hay) se conserva: sin él no se puede apuntar a un
+	// relay en puerto no estándar, y en IPv6 el ":" es parte del host.
 	return raw
 }
 

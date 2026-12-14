@@ -1,9 +1,15 @@
 package client
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"sekailink/server/internal/config"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestCancelRequestAbortsRegisteredContext(t *testing.T) {
@@ -32,4 +38,84 @@ func TestCancelRequestAbortsRegisteredContext(t *testing.T) {
 	// IDs inexistentes no deben panicar.
 	c.cancelRequest("missing")
 	c.unregisterCancel("missing")
+}
+
+func TestPingLoopSendsPingsAndStops(t *testing.T) {
+	orig := pingInterval
+	pingInterval = 50 * time.Millisecond
+	defer func() { pingInterval = orig }()
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	serverConnCh := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
+			return
+		}
+		serverConnCh <- conn
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer clientConn.Close()
+
+	var serverConn *websocket.Conn
+	select {
+	case serverConn = <-serverConnCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server conn")
+	}
+	defer serverConn.Close()
+
+	pongCh := make(chan struct{}, 16)
+	// Los pong del cliente sólo se procesan cuando este lee: el
+	// lector de abajo cumple el rol del loop de connectAndServe.
+	clientConn.SetPongHandler(func(string) error {
+		select {
+		case pongCh <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+	go func() {
+		for {
+			if _, _, err := clientConn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	serverConn.SetPongHandler(func(string) error { return nil })
+	go func() {
+		for {
+			if _, _, err := serverConn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	c := New(&config.Config{LocalHost: "127.0.0.1", LocalPort: 11434, MaxBodySizeMB: 10})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		c.pingLoop(clientConn, stop)
+		close(done)
+	}()
+
+	select {
+	case <-pongCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no pong received from pingLoop pings")
+	}
+
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pingLoop did not stop")
+	}
 }

@@ -20,6 +20,17 @@ const (
 	reconnectDelay = 5 * time.Second
 	writeTimeout   = 30 * time.Second
 	maxConcurrent  = 10
+	// Igual que el core (issue #11): ping cada 30 s mantiene viva la
+	// conexión tras proxies idle (Cloudflare corta a los ~100 s), y
+	// pongWait es el deadline máximo sin señal del otro extremo.
+	writeWait         = 10 * time.Second
+	maxWSMessageBytes = 16 << 20 // 16 MiB
+)
+
+// Son vars (no consts) para que los tests puedan acortar los tiempos.
+var (
+	pingInterval = 30 * time.Second
+	pongWait     = 75 * time.Second
 )
 
 type Client struct {
@@ -92,6 +103,29 @@ func (c *Client) send(msg protocol.Message) error {
 	return c.conn.WriteJSON(msg)
 }
 
+// pingLoop manda pings periódicos al core (issue #11). El core hace
+// lo mismo hacia acá: si el otro extremo deja de responder pongs,
+// su deadline de lectura vence y reconectar es responsabilidad de
+// este lado (Run vuelve a llamar connectAndServe).
+func (c *Client) pingLoop(conn *websocket.Conn, stop <-chan struct{}) {
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-c.done:
+			return
+		case <-ticker.C:
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
+				log.Printf("ws ping to relay failed: %v", err)
+				conn.Close()
+				return
+			}
+		}
+	}
+}
+
 func (c *Client) wsURL() string {
 	scheme := c.cfg.RelayScheme()
 	host := c.cfg.RelayHost()
@@ -133,12 +167,31 @@ func (c *Client) connectAndServe() error {
 	c.conn = conn
 	c.connMu.Unlock()
 
+	stopPing := make(chan struct{})
 	defer func() {
+		close(stopPing)
 		c.connMu.Lock()
 		c.conn = nil
 		c.connMu.Unlock()
 		conn.Close()
 	}()
+
+	conn.SetReadLimit(maxWSMessageBytes)
+	// Deadline de lectura extendido por cada ping del core (señal de
+	// vida aunque no haya requests) y por cada pong a los nuestros.
+	// Sin esto, un core caído en silencio dejaría ReadJSON bloqueado.
+	conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	conn.SetPingHandler(func(msg string) error {
+		if err := conn.SetReadDeadline(time.Now().Add(pongWait)); err != nil {
+			return err
+		}
+		return conn.WriteControl(websocket.PongMessage, []byte(msg), time.Now().Add(writeWait))
+	})
+
+	go c.pingLoop(conn, stopPing)
 
 	if err := c.authenticate(conn); err != nil {
 		return err
@@ -211,6 +264,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		return fmt.Errorf("marshal auth: %w", err)
 	}
 
+	conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err := conn.WriteJSON(protocol.Message{
 		Type:    protocol.MsgAuth,
 		Payload: string(payload),

@@ -112,6 +112,11 @@ JSON messages over one persistent WebSocket (`sekai-core/internal/protocol`):
 | `cancel` | core → agent | `{id}` — abort the in-flight local request |
 | `heartbeat` | agent → core | keepalive |
 
+Liveness uses WebSocket ping/pong frames (30 s ping, 75 s read
+deadline) in both directions, independent of the `heartbeat` message:
+idle connections stay up behind proxies and dead ones are detected
+so the agent reconnects (#11).
+
 Transitional note: today the agent authenticates with the credential
 `code` + API key (the same key clients use). The target design
 (enrollment token → server token for the agent, Gate keys for clients)
