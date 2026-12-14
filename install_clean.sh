@@ -11,6 +11,7 @@ BIN_NAME="sekai-server"
 #  Parse flags 
 URL_PROVIDER=""
 API_KEY=""
+ENROLL=""
 LOCAL_PORT=""
 LOCAL_HOST=""
 RELAY=""
@@ -19,13 +20,14 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --url-provider=*) URL_PROVIDER="${1#*=}" ;;
     --api-key=*)      API_KEY="${1#*=}" ;;
+    --enroll=*)       ENROLL="${1#*=}" ;;
     --local-port=*)   LOCAL_PORT="${1#*=}" ;;
     --local-host=*)   LOCAL_HOST="${1#*=}" ;;
     --relay=*)        RELAY="${1#*=}" ;;
     --install-dir=*)  INSTALL_DIR="${1#*=}" ;;
     *)
       echo "Unknown option: $1"
-      echo "Usage: install.sh [--url-provider=URL] [--api-key=KEY] [--local-port=PORT] [--local-host=HOST] [--relay=URL]"
+      echo "Usage: install.sh [--enroll=TOKEN] [--url-provider=URL] [--api-key=KEY] [--local-port=PORT] [--local-host=HOST] [--relay=URL]"
       exit 1
       ;;
   esac
@@ -150,8 +152,23 @@ fi
 echo "Installed to ${INSTALLED_PATH}"
 
 #  Save config 
-if [ -n "$URL_PROVIDER" ] || [ -n "$API_KEY" ]; then
+if [ -n "$ENROLL" ]; then
+  # El binario canjea el token (un solo uso) y guarda la config 0600
+  # con el server token durable; el enrollment token nunca va a disco.
   mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+  RELAY="${RELAY:-wss://core.sekailink.dev}"
+  URL_PROVIDER="${URL_PROVIDER:-https://sekailink.dev}"
+  LOCAL_HOST="${LOCAL_HOST:-localhost}"
+  LOCAL_PORT="${LOCAL_PORT:-11434}"
+  echo "Enrolling with ${URL_PROVIDER}..."
+  "${INSTALLED_PATH}" --enroll="${ENROLL}" --enroll-only \
+    --relay="${RELAY}" --url-provider="${URL_PROVIDER}" \
+    --local-host="${LOCAL_HOST}" --local-port="${LOCAL_PORT}"
+  echo "Config saved to ${CONFIG_FILE}"
+elif [ -n "$URL_PROVIDER" ] || [ -n "$API_KEY" ]; then
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 
   # Read existing config if any
   OLD_CONFIG=""
@@ -163,11 +180,11 @@ if [ -n "$URL_PROVIDER" ] || [ -n "$API_KEY" ]; then
   if command -v jq >/dev/null 2>&1; then
     # Use jq for robust JSON manipulation
     RELAY="${RELAY:-$(echo "$OLD_CONFIG" | jq -r '.relay // empty')}"
-    RELAY="${RELAY:-https://sekailink.dev}"
+    RELAY="${RELAY:-wss://core.sekailink.dev}"
     LOCAL_HOST="${LOCAL_HOST:-$(echo "$OLD_CONFIG" | jq -r '.local_host // empty')}"
     LOCAL_HOST="${LOCAL_HOST:-localhost}"
     LOCAL_PORT="${LOCAL_PORT:-$(echo "$OLD_CONFIG" | jq -r '.local_port // empty')}"
-    LOCAL_PORT="${LOCAL_PORT:-3000}"
+    LOCAL_PORT="${LOCAL_PORT:-11434}"
 
     NEW_CONFIG=$(echo "{}" | jq \
       --arg relay "$RELAY" \
@@ -181,11 +198,11 @@ if [ -n "$URL_PROVIDER" ] || [ -n "$API_KEY" ]; then
   else
     # Fallback: simple shell JSON construction
     RELAY="${RELAY:-$(echo "$OLD_CONFIG" | sed -n 's/.*"relay"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')}"
-    RELAY="${RELAY:-https://sekailink.dev}"
+    RELAY="${RELAY:-wss://core.sekailink.dev}"
     LOCAL_HOST="${LOCAL_HOST:-$(echo "$OLD_CONFIG" | sed -n 's/.*"local_host"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')}"
     LOCAL_HOST="${LOCAL_HOST:-localhost}"
     LOCAL_PORT="${LOCAL_PORT:-$(echo "$OLD_CONFIG" | sed -n 's/.*"local_port"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p')}"
-    LOCAL_PORT="${LOCAL_PORT:-3000"}
+    LOCAL_PORT="${LOCAL_PORT:-11434}"
 
     cat > "$CONFIG_FILE" <<- ENDOFFILE
 	{
@@ -198,6 +215,7 @@ if [ -n "$URL_PROVIDER" ] || [ -n "$API_KEY" ]; then
 ENDOFFILE
   fi
 
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
   echo "Config saved to ${CONFIG_FILE}"
 fi
 
@@ -211,13 +229,13 @@ if [ -f "$CONFIG_FILE" ] && [ -s "$CONFIG_FILE" ]; then
   if [ "$OS" = "windows" ]; then
     "${INSTALLED_PATH}" &
   else
-    nohup "${INSTALLED_PATH}" > /dev/null 2>&1 &
+    nohup "${INSTALLED_PATH}" > "${CONFIG_DIR}/sekai-server.log" 2>&1 &
   fi
 
   PID=$!
   echo "sekai-server started (PID: ${PID})"
   echo ""
-  echo "To check logs, run: ${INSTALLED_PATH} 2>&1"
+  echo "Logs: tail -f ${CONFIG_DIR}/sekai-server.log"
   echo "To stop, run: kill ${PID}"
 else
   echo ""

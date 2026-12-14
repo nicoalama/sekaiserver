@@ -22,6 +22,10 @@ type Message struct {
 type AuthPayload struct {
 	Code string `json:"code"`
 	Key  string `json:"key"`
+	// ServerID identifica al server enrolado (issue #15). Key es el
+	// server token durable; en agentes legacy sin enrolar sigue
+	// siendo la API key de la credencial (compatibilidad temporal).
+	ServerID string `json:"serverId,omitempty"`
 }
 
 type RequestPayload struct {

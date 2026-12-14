@@ -19,15 +19,22 @@ Sin puertos entrantes, sin IP pública, sin polling.
 
 1. El usuario crea una credencial en la web: obtiene `code` (`t_...`),
    `urlProvider` y una **API key random** que se muestra una sola vez.
-2. Instala el agente (ver README) con `--relay`, `--url-provider` y
-   `--api-key` (o `SEKAILINK_API_KEY`).
-3. El agente deriva el `code` desde `urlProvider`, conecta a
-   `wss://{relay}/ws` y manda `auth {code, key}` como primer mensaje.
-4. Por cada `request` recibido, proxa al backend local:
+2. Genera un **install token** (enrollment, un solo uso, 15 min)
+   desde el dashboard e instala el agente con `--enroll=<token>`,
+   `--relay` y `--url-provider` (origen web). `--api-key` sigue
+   como legacy temporal.
+3. Al primer arranque el agente canjea el token en
+   `POST /api/enroll` por su **server token durable** (+ `server_id`,
+   `code`, `url_provider`), lo guarda en la config (`0600`) y nunca
+   ve la API key de cliente. Reusar el token falla (`already used`).
+4. El agente deriva el `code` desde `urlProvider`, conecta a
+   `wss://{relay}/ws` y manda `auth {code, key, serverId}` (key =
+   server token) como primer mensaje.
+5. Por cada `request` recibido, proxa al backend local:
    - respuesta completa → un mensaje `response`;
    - streaming → mensajes `stream_chunk` hasta `stream_end`, con el
      payload SSE tal cual (incluido `[DONE]`).
-5. Ante caídas, reconecta (backoff simple; backoff exponencial + jitter
+6. Ante caídas, reconecta (backoff simple; backoff exponencial + jitter
    es el issue #44).
 
 ## Protocolo de wire
@@ -37,7 +44,7 @@ Definido en `sekai-core/internal/protocol/messages.go` y espejado en
 
 | Mensaje | Payload |
 |---|---|
-| `auth` (agent→core, primero) | `{"code": "...", "key": "..."}` |
+| `auth` (agent→core, primero) | `{"code": "...", "key": "...", "serverId": "..."}` |
 | `auth_ok` / `error` | — / `{"message": "..."}` |
 | `request` (core→agent) | `{"id", "method", "path", "headers", "body"?, "stream"}` |
 | `response` (agent→core) | `{"id", "statusCode", "headers", "body"}` |
@@ -55,12 +62,14 @@ Reglas:
 
 ## Autenticación (transicional → destino)
 
-Hoy (legacy): el agente usa `{code, API key}` de la credencial, la misma
-key que usan los clientes contra `/t_<code>/v1/...`. Es transicional.
+Hoy: el agente enrolado usa `{code, server token, serverId}`; el core
+valida el hash scrypt desde el snapshot firmado y el proxy HTTP sigue
+validando la API key de cliente por separado. El fallback legacy
+(`{code, API key}`) existe sólo para instalaciones viejas y el core lo
+loggea.
 
-Destino (Fase 0/1): enrollment token de un solo uso → server token
-durable para el agente; Gate keys separadas para clientes
-(issues #15, #26, #27). El agente no debe ver Gate keys.
+Destino (Fase 1): Gate keys separadas para clientes (issues #26, #27).
+El agente no debe ver Gate keys.
 
 ## Configuración
 
@@ -70,7 +79,9 @@ Fuentes (prioridad): env var > flag > archivo.
 |---|---|---|
 | `RELAY` | `--relay` | `ws://localhost:8080` |
 | `URL_PROVIDER` | `--url-provider` | — |
-| `SEKAILINK_API_KEY` | `--api-key` | — |
+| `SEKAILINK_API_KEY` (legacy) | `--api-key` | — |
+| `SEKAILINK_SERVER_TOKEN` | `--server-token` | config tras enrollment |
+| `SEKAILINK_ENROLL` | `--enroll` | — (un solo uso; `--enroll-only` sale tras canjear) |
 | `LOCAL_HOST` | `--local-host` | `localhost` |
 | `LOCAL_PORT` | `--local-port` | `11434` |
 | — | `--allow-external-host` | `false` (sólo loopback) |
@@ -84,16 +95,18 @@ el modo daemon no interactivo, el #28.
 
 ```bash
 curl -sL https://sekailink.dev/install | sh -s -- \
+  --enroll=enr_YOUR_TOKEN \
   --relay=wss://core.sekailink.dev \
-  --url-provider=https://sekailink.dev/t_YOUR_CODE \
-  --api-key=sk_YOUR_API_KEY
+  --url-provider=https://sekailink.dev
 ```
 
 `install.sh` descarga el binario del release correcto (OS/arch),
-verifica SHA256 contra `checksums.txt`, guarda la config y arranca.
-Los arreglos de instalación (stdin en `curl | sh`, permisos `0600`,
-checksums) son los issues #16/#28 — hasta que estén, preferir pasar
-todos los flags como arriba.
+verifica SHA256 contra `checksums.txt`, canjea el enrollment
+(`--enroll-only`, que persiste la config `0600`) o guarda la config
+legacy, y arranca el daemon con logs en
+`~/.sekai-server/sekai-server.log`. No lee de stdin (en `curl | sh`
+stdin es el script); sin TTY y sin flags, falla con instrucciones
+(issue #16).
 
 ## Fuera de alcance (explícito)
 

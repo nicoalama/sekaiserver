@@ -36,14 +36,22 @@ OpenAI-compatible client
 2. Create a credential. You get a **URL Provider** (`/t_<code>`) and an
    **API Key** — the key is shown **once**; copy it then. Rotate it any
    time from the credential dashboard.
-3. Install and run sekai-server:
+3. Generate an **install token** from the credential dashboard
+   ("Generate install token", single-use, 15 minutes) and install:
 
 ```bash
 curl -sL https://sekailink.dev/install | sh -s -- \
+  --enroll=enr_YOUR_ENROLLMENT_TOKEN \
   --relay=wss://core.sekailink.dev \
-  --url-provider=https://sekailink.dev/t_YOUR_CODE \
-  --api-key=sk_YOUR_API_KEY
+  --url-provider=https://sekailink.dev
 ```
+
+On first start the agent exchanges the token at `POST /api/enroll`
+for its own durable **server token**, saved to the config file
+(`0600`). The install command contains no long-lived credential,
+and the agent never receives your client API key. Reusing an
+enrollment token fails with a clear error (`already used` /
+`expired`). `--api-key=sk_...` still works as a legacy fallback.
 
 > `core.sekailink.dev` is the planned production core host (deployment
 > pending). Until it is live, point `--relay` at a self-hosted core, e.g.
@@ -67,12 +75,14 @@ services:
     depends_on:
       - ollama
     environment:
-      # main.go reads SEKAILINK_API_KEY (not API_KEY)
-      - SEKAILINK_API_KEY=sk_YOUR_API_KEY
+      # Server token from enrollment (or SEKAILINK_ENROLL=<token> for
+      # first start). main.go reads SEKAILINK_API_KEY only as legacy.
+      - SEKAILINK_SERVER_TOKEN=srv_YOUR_SERVER_TOKEN
       - RELAY=ws://host.docker.internal:8080
       - URL_PROVIDER=https://sekailink.dev/t_YOUR_CODE
       - LOCAL_HOST=ollama
       - LOCAL_PORT=11434
+      - ALLOW_EXTERNAL_HOST=true
 
 volumes:
   ollama_data:
@@ -94,10 +104,12 @@ Priority: environment variable > CLI flag > config file.
 |---|---|---|---|
 | Core WebSocket | `RELAY` | `--relay` | `ws://localhost:8080` |
 | Credential URL | `URL_PROVIDER` | `--url-provider` | — |
-| API key | `SEKAILINK_API_KEY` | `--api-key` | — |
+| API key (legacy) | `SEKAILINK_API_KEY` | `--api-key` | — |
+| Server token | `SEKAILINK_SERVER_TOKEN` | `--server-token` | — (config file after enrollment) |
+| Enrollment token (one-time) | `SEKAILINK_ENROLL` | `--enroll` | — (`--enroll-only` exchanges and exits) |
 | Local host | `LOCAL_HOST` | `--local-host` | `localhost` |
 | Local port | `LOCAL_PORT` | `--local-port` | `11434` |
-| Allow non-loopback backend | — | `--allow-external-host` | `false` |
+| Allow non-loopback backend | `ALLOW_EXTERNAL_HOST` | `--allow-external-host` | `false` |
 | Max response body (MB) | — | `--max-body-size` | `10` |
 | Config path | — | `--config` | platform default |
 | Version (diagnostic, exits immediately) | — | `--version` | — |
@@ -108,7 +120,7 @@ JSON messages over one persistent WebSocket (`sekai-core/internal/protocol`):
 
 | Type | Direction | Payload |
 |---|---|---|
-| `auth` | agent → core | `{code, key}` (first message) |
+| `auth` | agent → core | `{code, key, serverId?}` (first message; `key` is the server token when enrolled) |
 | `auth_ok` / `error` | core → agent | — |
 | `request` | core → agent | `{id, method, path, headers, body?, stream}` |
 | `response` | agent → core | `{id, statusCode, headers, body}` |
@@ -121,10 +133,11 @@ deadline) in both directions, independent of the `heartbeat` message:
 idle connections stay up behind proxies and dead ones are detected
 so the agent reconnects (#11).
 
-Transitional note: today the agent authenticates with the credential
-`code` + API key (the same key clients use). The target design
-(enrollment token → server token for the agent, Gate keys for clients)
-is tracked in the milestone issues #15/#26/#27.
+Enrollment (issue #15): enrolled agents authenticate with
+`code` + their durable server token; the client API key stays with
+the client and is never sent to the agent. Legacy `--api-key`
+agents still authenticate during the transition; Gate keys for
+clients are tracked in #26/#27.
 
 ## Related
 

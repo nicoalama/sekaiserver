@@ -257,9 +257,12 @@ func (c *Client) connectAndServe() error {
 }
 
 func (c *Client) authenticate(conn *websocket.Conn) error {
+	// Server token durable si está enrolado (issue #15); APIKey sólo
+	// como fallback legacy para instalaciones viejas.
 	payload, err := json.Marshal(protocol.AuthPayload{
-		Code: c.cfg.ExtractCode(),
-		Key:  c.cfg.APIKey,
+		Code:     c.cfg.ExtractCode(),
+		Key:      c.cfg.AuthKey(),
+		ServerID: c.cfg.ServerID,
 	})
 	if err != nil {
 		return fmt.Errorf("marshal auth: %w", err)

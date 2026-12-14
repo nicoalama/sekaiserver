@@ -17,9 +17,15 @@ services:
     environment:
       - RELAY=wss://core.sekailink.dev
       - URL_PROVIDER=https://sekailink.dev/t_YOUR_CODE
-      - API_KEY=sk_YOUR_API_KEY
+      # Credencial del agente: server token tras enrollment (issue #15).
+      # Para el primer arranque podés pasar SEKAILINK_ENROLL=<token>
+      # en su lugar; el agente lo canjea una vez y usa el server token
+      # de ahí en más. SEKAILINK_API_KEY=<key> sigue como legacy.
+      - SEKAILINK_SERVER_TOKEN=srv_YOUR_SERVER_TOKEN
       - LOCAL_HOST=ollama
       - LOCAL_PORT=11434
+      # El backend es otro contenedor (host no-loopback): explícito.
+      - ALLOW_EXTERNAL_HOST=true
 
 volumes:
   ollama_data:

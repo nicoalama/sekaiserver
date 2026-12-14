@@ -11,6 +11,7 @@ BIN_NAME="sekai-server"
 # ── Parse flags ──────────────────────────────────────────────────────────────
 URL_PROVIDER=""
 API_KEY=""
+ENROLL=""
 LOCAL_PORT=""
 LOCAL_HOST=""
 RELAY=""
@@ -20,47 +21,53 @@ while [ $# -gt 0 ]; do
     --uninstall)      exec "$(dirname "$0")/uninstall.sh" --yes ;;
     --url-provider=*) URL_PROVIDER="${1#*=}" ;;
     --api-key=*)      API_KEY="${1#*=}" ;;
+    --enroll=*)       ENROLL="${1#*=}" ;;
     --local-port=*)   LOCAL_PORT="${1#*=}" ;;
     --local-host=*)   LOCAL_HOST="${1#*=}" ;;
     --relay=*)        RELAY="${1#*=}" ;;
     --install-dir=*)  INSTALL_DIR="${1#*=}" ;;
     *)
       echo "Unknown option: $1"
-      echo "Usage: install.sh [--uninstall] [--url-provider=URL] [--api-key=KEY] [--local-port=PORT] [--local-host=HOST] [--relay=URL]"
+      echo "Usage: install.sh [--uninstall] [--enroll=TOKEN] [--url-provider=URL] [--api-key=KEY] [--local-port=PORT] [--local-host=HOST] [--relay=URL]"
       exit 1
       ;;
   esac
   shift
 done
 
-# ── Resolve config values (flag > env > prompt) ──────────────────────────────
+# ── Resolve config values (flag > env > default) ─────────────────────────────
+# Nunca se lee de stdin a secas: con `curl | sh` stdin ES el script y
+# `read` consumiría el instalador (issue #16). Si falta info y hay TTY,
+# se pregunta por /dev/tty; si no, se falla con instrucciones claras.
 INTERACTIVE=false
+TTY_DEV=""
+if [ -c /dev/tty ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  TTY_DEV="/dev/tty"
+fi
 
-[ -z "$RELAY" ] && RELAY="${SEKAILINK_RELAY:-}"
-[ -z "$URL_PROVIDER" ] && URL_PROVIDER="${SEKAILINK_URL_PROVIDER:-}"
+[ -z "$RELAY" ] && RELAY="${SEKAILINK_RELAY:-wss://core.sekailink.dev}"
+[ -z "$URL_PROVIDER" ] && URL_PROVIDER="${SEKAILINK_URL_PROVIDER:-https://sekailink.dev}"
 [ -z "$API_KEY" ] && API_KEY="${SEKAILINK_API_KEY:-}"
+[ -z "$ENROLL" ] && ENROLL="${SEKAILINK_ENROLL:-}"
 
-if [ -z "$RELAY" ] || [ -z "$URL_PROVIDER" ] || [ -z "$API_KEY" ]; then
-  INTERACTIVE=true
-  echo "=============================================="
-  echo "  sekai-server installer"
-  echo "=============================================="
-  echo ""
-
-  if [ -z "$RELAY" ]; then
-    printf "sekai-core WebSocket address (e.g. wss://core.sekailink.dev): "
-    read -r RELAY
+if [ -z "$ENROLL" ] && [ -z "$API_KEY" ]; then
+  if [ -n "$TTY_DEV" ]; then
+    INTERACTIVE=true
+    echo "=============================================="
+    echo "  sekai-server installer"
+    echo "=============================================="
+    echo ""
+    printf "Your credential URL from the dashboard: " > "$TTY_DEV"
+    read -r URL_PROVIDER < "$TTY_DEV"
+    printf "Your API key: " > "$TTY_DEV"
+    read -r API_KEY < "$TTY_DEV"
+    echo ""
+  else
+    echo "Error: falta la credencial de instalación." >&2
+    echo "Pasá --enroll=<token> (recomendado, desde el dashboard) o --api-key=<key> (legacy):" >&2
+    echo "  curl -sL https://sekailink.dev/install | sh -s -- --enroll=<token> --relay=wss://core.sekailink.dev --url-provider=https://sekailink.dev" >&2
+    exit 1
   fi
-  if [ -z "$URL_PROVIDER" ]; then
-    printf "Your credential URL from the dashboard: "
-    read -r URL_PROVIDER
-  fi
-  if [ -z "$API_KEY" ]; then
-    printf "Your API key: "
-    read -r API_KEY
-  fi
-
-  echo ""
 fi
 
 # ── Detect OS and architecture ───────────────────────────────────────────────
@@ -190,8 +197,23 @@ LOCAL_HOST="${LOCAL_HOST:-localhost}"
 LOCAL_PORT="${LOCAL_PORT:-11434}"
 
 mkdir -p "$CONFIG_DIR"
+chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 
-cat > "$CONFIG_FILE" << EOF
+if [ -n "$ENROLL" ]; then
+  # El binario canjea el enrollment token (un solo uso) y guarda el
+  # server token durable en la config con permisos 0600. Si el token
+  # ya fue usado o expiró, esto falla acá, a la vista, y el script
+  # aborta (set -e) antes de levantar el daemon. El enrollment
+  # token en sí nunca se escribe a disco.
+  echo "Enrolling with ${URL_PROVIDER}..."
+  "${INSTALLED_PATH}" --enroll="${ENROLL}" --enroll-only \
+    --relay="${RELAY}" \
+    --url-provider="${URL_PROVIDER}" \
+    --local-host="${LOCAL_HOST}" \
+    --local-port="${LOCAL_PORT}"
+else
+  # Camino legacy (--api-key): config creada sólo por el owner.
+  ( umask 077; cat > "$CONFIG_FILE" << EOF
 {
   "relay": "${RELAY}",
   "url_provider": "${URL_PROVIDER}",
@@ -200,15 +222,18 @@ cat > "$CONFIG_FILE" << EOF
   "local_port": ${LOCAL_PORT}
 }
 EOF
+  )
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+fi
 
 echo "Config saved to ${CONFIG_FILE}"
 
 # ── Start sekai-server ──────────────────────────────────────────────────────
 START_NOW=true
-if [ "$INTERACTIVE" = true ]; then
+if [ "$INTERACTIVE" = true ] && [ -n "$TTY_DEV" ]; then
   echo ""
-  printf "Start sekai-server now? [Y/n] "
-  read -r START_REPLY
+  printf "Start sekai-server now? [Y/n] " > "$TTY_DEV"
+  read -r START_REPLY < "$TTY_DEV"
   case "$START_REPLY" in
     n|N|no|NO) START_NOW=false ;;
   esac
@@ -219,15 +244,18 @@ if [ "$START_NOW" = true ]; then
   echo "Starting sekai-server..."
   echo ""
 
+  # Logs a archivo (no a /dev/null): si la conexión falla, el usuario
+  # ve el motivo sin re-correr el binario a mano.
+  LOG_FILE="${CONFIG_DIR}/sekai-server.log"
   if [ "$OS" = "windows" ]; then
-    "${INSTALLED_PATH}" &
+    "${INSTALLED_PATH}" > "${LOG_FILE}" 2>&1 &
   else
-    nohup "${INSTALLED_PATH}" > /dev/null 2>&1 &
+    nohup "${INSTALLED_PATH}" > "${LOG_FILE}" 2>&1 &
   fi
 
   PID=$!
   echo "sekai-server started (PID: ${PID})"
   echo ""
-  echo "To check logs, run: ${INSTALLED_PATH} 2>&1"
+  echo "Logs: tail -f ${LOG_FILE}"
   echo "To stop, run: kill ${PID}"
 fi
