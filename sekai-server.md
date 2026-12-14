@@ -82,9 +82,9 @@ el modo daemon no interactivo, el #28.
 ## Instalación
 
 ```bash
-curl -sL https://sekailink.vercel.app/install | sh -s -- \
+curl -sL https://sekailink.dev/install | sh -s -- \
   --relay=wss://core.sekailink.dev \
-  --url-provider=https://sekailink.vercel.app/t_YOUR_CODE \
+  --url-provider=https://sekailink.dev/t_YOUR_CODE \
   --api-key=sk_YOUR_API_KEY
 ```
 

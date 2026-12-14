@@ -20,7 +20,7 @@ OpenAI-compatible client
    Ollama / LM Studio / any OpenAI-compatible local backend
 ```
 
-- The web (`sekailink.vercel.app`) is the **control plane**: login,
+- The web (`sekailink.dev`) is the **control plane**: login,
   dashboard and credential management. Legacy `/t_<code>/...` URLs are
   forwarded by the web to the core while `SEKAI_CORE_URL` is configured.
 - The agent never polls anything and never accepts inbound connections.
@@ -29,16 +29,16 @@ OpenAI-compatible client
 
 ## Quick start
 
-1. Go to **[sekailink.vercel.app](https://sekailink.vercel.app)** and log in.
+1. Go to **[sekailink.dev](https://sekailink.dev)** and log in.
 2. Create a credential. You get a **URL Provider** (`/t_<code>`) and an
    **API Key** — the key is shown **once**; copy it then. Rotate it any
    time from the credential dashboard.
 3. Install and run sekai-server:
 
 ```bash
-curl -sL https://sekailink.vercel.app/install | sh -s -- \
+curl -sL https://sekailink.dev/install | sh -s -- \
   --relay=wss://core.sekailink.dev \
-  --url-provider=https://sekailink.vercel.app/t_YOUR_CODE \
+  --url-provider=https://sekailink.dev/t_YOUR_CODE \
   --api-key=sk_YOUR_API_KEY
 ```
 
@@ -67,7 +67,7 @@ services:
       # main.go reads SEKAILINK_API_KEY (not API_KEY)
       - SEKAILINK_API_KEY=sk_YOUR_API_KEY
       - RELAY=ws://host.docker.internal:8080
-      - URL_PROVIDER=https://sekailink.vercel.app/t_YOUR_CODE
+      - URL_PROVIDER=https://sekailink.dev/t_YOUR_CODE
       - LOCAL_HOST=ollama
       - LOCAL_PORT=11434
 
@@ -80,7 +80,7 @@ docker compose up -d
 ```
 
 4. Point any OpenAI-compatible client at
-   `https://sekailink.vercel.app/t_YOUR_CODE/v1/chat/completions` with
+   `https://sekailink.dev/t_YOUR_CODE/v1/chat/completions` with
    your API key (`x-api-key` header or `Authorization: Bearer`).
 
 ## Configuration
