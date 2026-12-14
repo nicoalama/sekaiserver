@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,13 +17,45 @@ const (
 )
 
 type Config struct {
-	Relay             string `json:"relay"`
-	URLProvider       string `json:"url_provider"`
-	APIKey            string `json:"api_key"`
+	Relay       string `json:"relay"`
+	URLProvider string `json:"url_provider"`
+	// APIKey es la credencial legacy (compatibilidad temporal,
+	// issue #15). Los agentes enrolados usan ServerToken y no deben
+	// guardar la API key de cliente en disco.
+	APIKey            string `json:"api_key,omitempty"`
+	ServerID          string `json:"server_id,omitempty"`
+	ServerToken       string `json:"server_token,omitempty"`
 	LocalHost         string `json:"local_host"`
 	LocalPort         int    `json:"local_port"`
 	AllowExternalHost bool   `json:"allow_external_host"`
 	MaxBodySizeMB     int    `json:"max_body_size_mb"`
+}
+
+// AuthKey es la credencial que presenta el agente al core en el WS:
+// el server token durable si está enrolado; si no, la API key legacy.
+func (c *Config) AuthKey() string {
+	if c.ServerToken != "" {
+		return c.ServerToken
+	}
+	return c.APIKey
+}
+
+// WebBase deriva la base de la web (control plane) desde URLProvider
+// para canjear el enrollment token: scheme://host. Si URLProvider
+// está vacío o no trae scheme, cae al dominio oficial.
+func (c *Config) WebBase() string {
+	raw := strings.TrimSpace(c.URLProvider)
+	if raw == "" {
+		return "https://sekailink.dev"
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "https://sekailink.dev"
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 func DefaultConfigPath() (string, error) {
@@ -50,6 +83,9 @@ func (c *Config) Save(path string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("creating config dir: %w", err)
 	}
+	// MkdirAll no ajusta permisos si el dir ya existía (p.ej. creado
+	// por el instalador con 0755): la config lleva el server token.
+	_ = os.Chmod(dir, 0700)
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
@@ -57,6 +93,9 @@ func (c *Config) Save(path string) error {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
+	// WriteFile tampoco baja permisos de un archivo preexistente
+	// (issue #16: el instalador viejo dejaba 0644).
+	_ = os.Chmod(path, 0600)
 	return nil
 }
 
@@ -67,8 +106,8 @@ func (c *Config) Validate() error {
 	if c.URLProvider == "" {
 		return fmt.Errorf("url_provider is required")
 	}
-	if c.APIKey == "" {
-		return fmt.Errorf("api_key is required")
+	if c.AuthKey() == "" {
+		return fmt.Errorf("server_token/api_key is required (enroll with --enroll <token>, or pass --api-key)")
 	}
 	if c.LocalPort <= 0 || c.LocalPort > 65535 {
 		return fmt.Errorf("local_port must be between 1 and 65535")
@@ -156,9 +195,8 @@ func (c *Config) RelayHost() string {
 	if idx := strings.Index(raw, "/"); idx != -1 {
 		raw = raw[:idx]
 	}
-	if idx := strings.Index(raw, ":"); idx != -1 {
-		raw = raw[:idx]
-	}
+	// El puerto (si hay) se conserva: sin él no se puede apuntar a un
+	// relay en puerto no estándar, y en IPv6 el ":" es parte del host.
 	return raw
 }
 
@@ -178,6 +216,9 @@ func MergeFlags(base *Config, flags map[string]string) {
 	}
 	if v, ok := flags["api-key"]; ok && v != "" {
 		base.APIKey = v
+	}
+	if v, ok := flags["server-token"]; ok && v != "" {
+		base.ServerToken = v
 	}
 	if v, ok := flags["local-host"]; ok && v != "" {
 		base.LocalHost = v

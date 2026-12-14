@@ -9,6 +9,7 @@ const (
 	MsgResponse    MessageType = "response"
 	MsgStreamChunk MessageType = "stream_chunk"
 	MsgStreamEnd   MessageType = "stream_end"
+	MsgCancel      MessageType = "cancel"
 	MsgHeartbeat   MessageType = "heartbeat"
 	MsgError       MessageType = "error"
 )
@@ -21,6 +22,10 @@ type Message struct {
 type AuthPayload struct {
 	Code string `json:"code"`
 	Key  string `json:"key"`
+	// ServerID identifica al server enrolado (issue #15). Key es el
+	// server token durable; en agentes legacy sin enrolar sigue
+	// siendo la API key de la credencial (compatibilidad temporal).
+	ServerID string `json:"serverId,omitempty"`
 }
 
 type RequestPayload struct {
@@ -45,5 +50,11 @@ type StreamChunkPayload struct {
 }
 
 type StreamEndPayload struct {
+	ID string `json:"id"`
+}
+
+// CancelPayload: el core pide abortar el request porque su cliente
+// HTTP se desconectó (issue #10).
+type CancelPayload struct {
 	ID string `json:"id"`
 }

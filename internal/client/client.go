@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -16,27 +17,79 @@ import (
 )
 
 const (
-	reconnectDelay  = 5 * time.Second
-	writeTimeout    = 30 * time.Second
-	maxConcurrent   = 10
+	reconnectDelay = 5 * time.Second
+	writeTimeout   = 30 * time.Second
+	maxConcurrent  = 10
+	// Igual que el core (issue #11): ping cada 30 s mantiene viva la
+	// conexión tras proxies idle (Cloudflare corta a los ~100 s), y
+	// pongWait es el deadline máximo sin señal del otro extremo.
+	writeWait         = 10 * time.Second
+	maxWSMessageBytes = 16 << 20 // 16 MiB
+)
+
+// Son vars (no consts) para que los tests puedan acortar los tiempos.
+var (
+	pingInterval = 30 * time.Second
+	pongWait     = 75 * time.Second
 )
 
 type Client struct {
-	cfg   *config.Config
-	p     *proxy.Proxy
-	done  chan struct{}
-	conn  *websocket.Conn
+	cfg    *config.Config
+	p      *proxy.Proxy
+	done   chan struct{}
+	conn   *websocket.Conn
 	connMu sync.Mutex
-	sem   chan struct{}
+	sem    chan struct{}
+
+	// Una entrada por request en curso: el core manda `cancel` cuando
+	// su cliente HTTP se desconecta y acá abortamos contra el backend.
+	cancelMu sync.Mutex
+	cancels  map[string]context.CancelFunc
 }
 
 func New(cfg *config.Config) *Client {
 	target := fmt.Sprintf("http://%s:%d", cfg.LocalHost, cfg.LocalPort)
 	return &Client{
-		cfg:  cfg,
-		p:    proxy.New(target, cfg.MaxBodySizeMB),
-		done: make(chan struct{}),
-		sem:  make(chan struct{}, maxConcurrent),
+		cfg:     cfg,
+		p:       proxy.New(target, cfg.MaxBodySizeMB),
+		done:    make(chan struct{}),
+		sem:     make(chan struct{}, maxConcurrent),
+		cancels: make(map[string]context.CancelFunc),
+	}
+}
+
+// registerCancel crea el contexto cancelable de un request y lo
+// registra para poder abortarlo cuando llega un `cancel` del core.
+func (c *Client) registerCancel(id string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cancelMu.Lock()
+	if c.cancels == nil {
+		c.cancels = make(map[string]context.CancelFunc)
+	}
+	c.cancels[id] = cancel
+	c.cancelMu.Unlock()
+	return ctx, cancel
+}
+
+// unregisterCancel retira el registro y libera el contexto.
+func (c *Client) unregisterCancel(id string) {
+	c.cancelMu.Lock()
+	cancel := c.cancels[id]
+	delete(c.cancels, id)
+	c.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// cancelRequest aborta el backend request si sigue en curso.
+func (c *Client) cancelRequest(id string) {
+	c.cancelMu.Lock()
+	cancel := c.cancels[id]
+	delete(c.cancels, id)
+	c.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -48,6 +101,29 @@ func (c *Client) send(msg protocol.Message) error {
 	}
 	c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return c.conn.WriteJSON(msg)
+}
+
+// pingLoop manda pings periódicos al core (issue #11). El core hace
+// lo mismo hacia acá: si el otro extremo deja de responder pongs,
+// su deadline de lectura vence y reconectar es responsabilidad de
+// este lado (Run vuelve a llamar connectAndServe).
+func (c *Client) pingLoop(conn *websocket.Conn, stop <-chan struct{}) {
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-c.done:
+			return
+		case <-ticker.C:
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
+				log.Printf("ws ping to relay failed: %v", err)
+				conn.Close()
+				return
+			}
+		}
+	}
 }
 
 func (c *Client) wsURL() string {
@@ -91,13 +167,33 @@ func (c *Client) connectAndServe() error {
 	c.conn = conn
 	c.connMu.Unlock()
 
+	stopPing := make(chan struct{})
 	defer func() {
+		close(stopPing)
 		c.connMu.Lock()
 		c.conn = nil
 		c.connMu.Unlock()
 		conn.Close()
 	}()
 
+	conn.SetReadLimit(maxWSMessageBytes)
+	// Deadline de lectura extendido por cada ping del core (señal de
+	// vida aunque no haya requests) y por cada pong a los nuestros.
+	// Sin esto, un core caído en silencio dejaría ReadJSON bloqueado.
+	conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	conn.SetPingHandler(func(msg string) error {
+		if err := conn.SetReadDeadline(time.Now().Add(pongWait)); err != nil {
+			return err
+		}
+		return conn.WriteControl(websocket.PongMessage, []byte(msg), time.Now().Add(writeWait))
+	})
+
+	go c.pingLoop(conn, stopPing)
+
+	log.Printf("websocket connected to relay, authenticating (code %s)", c.cfg.ExtractCode())
 	if err := c.authenticate(conn); err != nil {
 		return err
 	}
@@ -142,6 +238,15 @@ func (c *Client) connectAndServe() error {
 				}()
 			}
 
+		case protocol.MsgCancel:
+			var p protocol.CancelPayload
+			if err := json.Unmarshal([]byte(msg.Payload), &p); err != nil {
+				log.Printf("invalid cancel payload: %v", err)
+				continue
+			}
+			log.Printf("cancel requested for %s (client disconnected)", p.ID)
+			c.cancelRequest(p.ID)
+
 		case protocol.MsgHeartbeat:
 			// gorilla/websocket handles ping/pong natively
 
@@ -152,14 +257,18 @@ func (c *Client) connectAndServe() error {
 }
 
 func (c *Client) authenticate(conn *websocket.Conn) error {
+	// Server token durable si está enrolado (issue #15); APIKey sólo
+	// como fallback legacy para instalaciones viejas.
 	payload, err := json.Marshal(protocol.AuthPayload{
-		Code: c.cfg.ExtractCode(),
-		Key:  c.cfg.APIKey,
+		Code:     c.cfg.ExtractCode(),
+		Key:      c.cfg.AuthKey(),
+		ServerID: c.cfg.ServerID,
 	})
 	if err != nil {
 		return fmt.Errorf("marshal auth: %w", err)
 	}
 
+	conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err := conn.WriteJSON(protocol.Message{
 		Type:    protocol.MsgAuth,
 		Payload: string(payload),
@@ -188,8 +297,15 @@ func (c *Client) handleRequest(req protocol.RequestPayload) {
 		reqBody = *req.Body
 	}
 
-	result, err := c.p.Forward(req.Method, req.Path, req.Headers, reqBody)
+	ctx, _ := c.registerCancel(req.ID)
+	defer c.unregisterCancel(req.ID)
+
+	result, err := c.p.Forward(ctx, req.Method, req.Path, req.Headers, reqBody)
 	if err != nil {
+		if ctx.Err() != nil {
+			log.Printf("request %s cancelled", req.ID)
+			return
+		}
 		log.Printf("proxy error for %s: %v", req.ID, err)
 		c.sendError(req.ID, err)
 		return
@@ -220,8 +336,15 @@ func (c *Client) handleStreamRequest(req protocol.RequestPayload) {
 		reqBody = *req.Body
 	}
 
-	ch, err := c.p.ForwardStream(req.Method, req.Path, req.Headers, reqBody)
+	ctx, _ := c.registerCancel(req.ID)
+	defer c.unregisterCancel(req.ID)
+
+	ch, err := c.p.ForwardStream(ctx, req.Method, req.Path, req.Headers, reqBody)
 	if err != nil {
+		if ctx.Err() != nil {
+			log.Printf("stream %s cancelled", req.ID)
+			return
+		}
 		log.Printf("proxy stream error for %s: %v", req.ID, err)
 		c.sendError(req.ID, err)
 		return
@@ -248,6 +371,11 @@ func (c *Client) handleStreamRequest(req protocol.RequestPayload) {
 			log.Printf("send stream chunk for %s: %v", req.ID, err)
 			return
 		}
+	}
+
+	if ctx.Err() != nil {
+		// Cancelado por el core: el pending ya no existe allá.
+		return
 	}
 
 	endPayload, _ := json.Marshal(protocol.StreamEndPayload{ID: req.ID})

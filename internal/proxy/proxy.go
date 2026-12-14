@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"bufio"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -11,12 +13,11 @@ import (
 	"time"
 )
 
-const streamChunkSize = 4096
-
 type Proxy struct {
-	Target      string
-	client      *http.Client
-	maxBodySize int64
+	Target       string
+	client       *http.Client
+	streamClient *http.Client
+	maxBodySize  int64
 }
 
 var sensitiveRequestHeaders = map[string]bool{
@@ -35,8 +36,8 @@ var sensitiveRequestHeaders = map[string]bool{
 }
 
 var sensitiveResponseHeaders = map[string]bool{
-	"server":          true,
-	"x-powered-by":    true,
+	"server":           true,
+	"x-powered-by":     true,
 	"x-aspnet-version": true,
 }
 
@@ -53,6 +54,9 @@ func New(target string, maxBodySizeMB int) *Proxy {
 			Timeout:   120 * time.Second,
 			Transport: transport,
 		},
+		// Sin Timeout total: un stream puede durar minutos y el
+		// timeout cortaría la generación a los 120 s (issue #9).
+		streamClient: &http.Client{Transport: transport},
 	}
 }
 
@@ -114,7 +118,7 @@ func filterResponseHeaders(resp *http.Response) map[string]string {
 	return out
 }
 
-func (p *Proxy) Forward(method, path string, headers map[string]string, body string) (*Result, error) {
+func (p *Proxy) Forward(ctx context.Context, method, path string, headers map[string]string, body string) (*Result, error) {
 	if err := validatePath(path); err != nil {
 		return nil, err
 	}
@@ -129,7 +133,7 @@ func (p *Proxy) Forward(method, path string, headers map[string]string, body str
 		reqBody = strings.NewReader(body)
 	}
 
-	req, err := http.NewRequest(method, safeURL, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, safeURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
@@ -157,7 +161,7 @@ func (p *Proxy) Forward(method, path string, headers map[string]string, body str
 	}, nil
 }
 
-func (p *Proxy) ForwardStream(method, path string, headers map[string]string, body string) (<-chan StreamChunk, error) {
+func (p *Proxy) ForwardStream(ctx context.Context, method, path string, headers map[string]string, body string) (<-chan StreamChunk, error) {
 	if err := validatePath(path); err != nil {
 		return nil, err
 	}
@@ -172,13 +176,13 @@ func (p *Proxy) ForwardStream(method, path string, headers map[string]string, bo
 		reqBody = strings.NewReader(body)
 	}
 
-	req, err := http.NewRequest(method, safeURL, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, safeURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 	req.Header = filterRequestHeaders(headers)
 
-	resp, err := p.client.Do(req)
+	resp, err := p.streamClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("forwarding request: %w", err)
 	}
@@ -188,15 +192,29 @@ func (p *Proxy) ForwardStream(method, path string, headers map[string]string, bo
 		defer resp.Body.Close()
 		defer close(ch)
 
-		buf := make([]byte, streamChunkSize)
+		// Línea por línea: conserva el framing SSE tal cual y evita
+		// partir una línea (o un carácter UTF-8) entre mensajes del
+		// WebSocket, donde cada chunk viaja como string JSON.
+		reader := bufio.NewReader(resp.Body)
 		for {
-			n, err := resp.Body.Read(buf)
-			if n > 0 {
-				ch <- StreamChunk{Data: string(buf[:n])}
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				// El canal está acotado (16): si el consumidor paró
+				// (cancel del core, issue #10/#13), salir en vez de
+				// bloquear este goroutine para siempre. El ctx en el
+				// request ya cerró resp.Body.
+				select {
+				case ch <- StreamChunk{Data: string(line)}:
+				case <-ctx.Done():
+					return
+				}
 			}
 			if err != nil {
 				if err != io.EOF {
-					ch <- StreamChunk{Err: err}
+					select {
+					case ch <- StreamChunk{Err: err}:
+					case <-ctx.Done():
+					}
 				}
 				return
 			}
