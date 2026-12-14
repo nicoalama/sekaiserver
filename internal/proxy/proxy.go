@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -11,12 +12,11 @@ import (
 	"time"
 )
 
-const streamChunkSize = 4096
-
 type Proxy struct {
-	Target      string
-	client      *http.Client
-	maxBodySize int64
+	Target       string
+	client       *http.Client
+	streamClient *http.Client
+	maxBodySize  int64
 }
 
 var sensitiveRequestHeaders = map[string]bool{
@@ -35,8 +35,8 @@ var sensitiveRequestHeaders = map[string]bool{
 }
 
 var sensitiveResponseHeaders = map[string]bool{
-	"server":          true,
-	"x-powered-by":    true,
+	"server":           true,
+	"x-powered-by":     true,
 	"x-aspnet-version": true,
 }
 
@@ -53,6 +53,9 @@ func New(target string, maxBodySizeMB int) *Proxy {
 			Timeout:   120 * time.Second,
 			Transport: transport,
 		},
+		// Sin Timeout total: un stream puede durar minutos y el
+		// timeout cortaría la generación a los 120 s (issue #9).
+		streamClient: &http.Client{Transport: transport},
 	}
 }
 
@@ -178,7 +181,7 @@ func (p *Proxy) ForwardStream(method, path string, headers map[string]string, bo
 	}
 	req.Header = filterRequestHeaders(headers)
 
-	resp, err := p.client.Do(req)
+	resp, err := p.streamClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("forwarding request: %w", err)
 	}
@@ -188,11 +191,14 @@ func (p *Proxy) ForwardStream(method, path string, headers map[string]string, bo
 		defer resp.Body.Close()
 		defer close(ch)
 
-		buf := make([]byte, streamChunkSize)
+		// Línea por línea: conserva el framing SSE tal cual y evita
+		// partir una línea (o un carácter UTF-8) entre mensajes del
+		// WebSocket, donde cada chunk viaja como string JSON.
+		reader := bufio.NewReader(resp.Body)
 		for {
-			n, err := resp.Body.Read(buf)
-			if n > 0 {
-				ch <- StreamChunk{Data: string(buf[:n])}
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				ch <- StreamChunk{Data: string(line)}
 			}
 			if err != nil {
 				if err != io.EOF {
